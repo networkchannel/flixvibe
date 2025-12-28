@@ -230,57 +230,219 @@ def detect_mature_content(title: str, description: str, genres: list) -> bool:
 
 # ============ INTELLIGENT JSON LOADER ============
 
+def count_filled_fields(obj: dict) -> int:
+    """Compte le nombre de champs non vides dans un dictionnaire"""
+    if not isinstance(obj, dict):
+        return 0
+    count = 0
+    for value in obj.values():
+        if value is not None and value != '' and value != [] and value != {}:
+            count += 1
+    return count
+
 def merge_episodes(existing_episodes: list, new_episodes: list) -> list:
-    """Fusionne intelligemment les épisodes - évite les doublons et ajoute les manquants"""
+    """
+    Fusionne intelligemment les épisodes d'une même saison
+    - Évite les doublons
+    - Garde la version la plus complète de chaque épisode
+    """
     episodes_dict = {}
     
     # Ajouter les épisodes existants
     for ep in existing_episodes:
-        key = (ep.get('season', 1), ep.get('episode', 1))
-        episodes_dict[key] = ep
+        episode_num = ep.get('episode_number', ep.get('episode', 1))
+        episodes_dict[episode_num] = ep
     
     # Fusionner avec les nouveaux épisodes
     for ep in new_episodes:
-        key = (ep.get('season', 1), ep.get('episode', 1))
-        if key in episodes_dict:
+        episode_num = ep.get('episode_number', ep.get('episode', 1))
+        if episode_num in episodes_dict:
             # Garder la version la plus complète (plus de champs remplis)
-            existing = episodes_dict[key]
-            new_count = sum(1 for v in ep.values() if v)
-            existing_count = sum(1 for v in existing.values() if v)
+            existing = episodes_dict[episode_num]
+            new_count = count_filled_fields(ep)
+            existing_count = count_filled_fields(existing)
+            
             if new_count > existing_count:
-                episodes_dict[key] = ep
+                episodes_dict[episode_num] = ep
+            else:
+                # Fusionner les champs manquants de la version existante
+                for k, v in ep.items():
+                    if k not in existing or not existing.get(k):
+                        existing[k] = v
         else:
-            episodes_dict[key] = ep
+            episodes_dict[episode_num] = ep
     
-    # Retourner trié par saison et épisode
-    return sorted(episodes_dict.values(), key=lambda x: (x.get('season', 1), x.get('episode', 1)))
+    # Retourner trié par numéro d'épisode
+    return sorted(episodes_dict.values(), key=lambda x: x.get('episode_number', x.get('episode', 1)))
+
+def merge_seasons(existing_seasons: list, new_seasons: list) -> list:
+    """
+    Fusionne intelligemment les saisons
+    - Si une saison existe dans les deux, fusionne les épisodes
+    - Garde toujours le maximum d'épisodes par saison
+    """
+    seasons_dict = {}
+    
+    # Ajouter les saisons existantes
+    for season in existing_seasons:
+        season_num = season.get('season_number', 1)
+        seasons_dict[season_num] = season
+    
+    # Fusionner avec les nouvelles saisons
+    for season in new_seasons:
+        season_num = season.get('season_number', 1)
+        if season_num in seasons_dict:
+            # Fusionner les épisodes de cette saison
+            existing_season = seasons_dict[season_num]
+            existing_episodes = existing_season.get('episodes', [])
+            new_episodes = season.get('episodes', [])
+            
+            # Fusionner les épisodes
+            merged_episodes = merge_episodes(existing_episodes, new_episodes)
+            existing_season['episodes'] = merged_episodes
+            
+            # Mettre à jour les autres champs si nécessaire
+            for k, v in season.items():
+                if k != 'episodes' and (not existing_season.get(k) or count_filled_fields({k: v}) > count_filled_fields({k: existing_season.get(k)})):
+                    existing_season[k] = v
+        else:
+            # Nouvelle saison, l'ajouter
+            seasons_dict[season_num] = season
+    
+    # Retourner trié par numéro de saison
+    return sorted(seasons_dict.values(), key=lambda x: x.get('season_number', 1))
 
 def merge_serie(existing: dict, new: dict) -> dict:
-    """Fusionne deux versions d'une même série"""
+    """
+    Fusionne deux versions d'une même série
+    - Gère la structure episodes_data.seasons
+    - Fusionne intelligemment toutes les saisons et épisodes
+    - Garde toujours le maximum de données
+    """
     merged = existing.copy()
     
-    # Mettre à jour les champs basiques avec les valeurs non vides
+    # Fusionner les champs basiques
     for key, value in new.items():
-        if key == 'episodes':
-            # Fusionner les épisodes intelligemment
+        if key == 'episodes_data':
+            # Gérer la structure episodes_data avec seasons
+            existing_episodes_data = existing.get('episodes_data', {})
+            new_episodes_data = new.get('episodes_data', {})
+            
+            if isinstance(existing_episodes_data, dict) and isinstance(new_episodes_data, dict):
+                merged_episodes_data = existing_episodes_data.copy()
+                
+                # Fusionner les saisons
+                existing_seasons = existing_episodes_data.get('seasons', [])
+                new_seasons = new_episodes_data.get('seasons', [])
+                
+                if existing_seasons or new_seasons:
+                    merged_episodes_data['seasons'] = merge_seasons(existing_seasons, new_seasons)
+                
+                # Fusionner les autres champs de episodes_data
+                for k, v in new_episodes_data.items():
+                    if k != 'seasons' and (k not in merged_episodes_data or not merged_episodes_data.get(k)):
+                        merged_episodes_data[k] = v
+                
+                merged['episodes_data'] = merged_episodes_data
+            elif new_episodes_data:
+                merged['episodes_data'] = new_episodes_data
+                
+        elif key == 'episodes':
+            # Support pour l'ancienne structure episodes (liste plate)
             existing_episodes = existing.get('episodes', [])
             new_episodes = new.get('episodes', [])
             merged['episodes'] = merge_episodes(existing_episodes, new_episodes)
-        elif value and (not existing.get(key) or len(str(value)) > len(str(existing.get(key, '')))):
-            merged[key] = value
+            
+        elif value is not None and value != '' and value != [] and value != {}:
+            # Pour les autres champs, garder la valeur la plus complète
+            if not merged.get(key) or count_filled_fields({key: value}) > count_filled_fields({key: merged.get(key)}):
+                merged[key] = value
     
     return merged
 
 def merge_movie(existing: dict, new: dict) -> dict:
-    """Fusionne deux versions d'un même film"""
+    """
+    Fusionne deux versions d'un même film
+    - Garde toujours le maximum de données
+    """
     merged = existing.copy()
     
     # Mettre à jour avec les valeurs non vides et plus complètes
     for key, value in new.items():
-        if value and (not existing.get(key) or len(str(value)) > len(str(existing.get(key, '')))):
-            merged[key] = value
+        if value is not None and value != '' and value != [] and value != {}:
+            if not merged.get(key) or count_filled_fields({key: value}) > count_filled_fields({key: merged.get(key)}):
+                merged[key] = value
     
     return merged
+
+def get_unique_key(item: dict) -> str:
+    """
+    Génère une clé unique pour identifier un contenu
+    Utilise plusieurs critères pour éviter les faux positifs
+    """
+    # Priorité 1: ID numérique
+    if item.get('id'):
+        return f"id_{item['id']}"
+    
+    # Priorité 2: TMDB ID
+    if item.get('tmdb_id'):
+        return f"tmdb_{item['tmdb_id']}"
+    
+    # Priorité 3: Slug (URL-friendly)
+    if item.get('slug'):
+        return f"slug_{item['slug']}"
+    
+    # Priorité 4: Titre normalisé
+    title = item.get('title', '').lower().strip()
+    if title:
+        # Nettoyer le titre pour éviter les variations
+        import re
+        title = re.sub(r'[^a-z0-9]', '', title)
+        return f"title_{title}"
+    
+    # Dernier recours: générer un hash
+    import hashlib
+    item_str = json.dumps(item, sort_keys=True)
+    return f"hash_{hashlib.md5(item_str.encode()).hexdigest()}"
+
+def find_matching_key(item: dict, merged_data: dict) -> str:
+    """
+    Trouve si un item existe déjà dans merged_data en utilisant plusieurs critères
+    PRIORITÉ: TMDB ID > Slug > Titre normalisé > ID numérique
+    Retourne la clé trouvée ou None
+    """
+    import re
+    
+    # PRIORITÉ 1: TMDB ID (le plus fiable pour identifier le même contenu)
+    if item.get('tmdb_id'):
+        for key, existing in merged_data.items():
+            if existing.get('tmdb_id') == item.get('tmdb_id') and existing.get('tmdb_id') is not None:
+                return key
+    
+    # PRIORITÉ 2: Slug (identifiant URL unique)
+    if item.get('slug'):
+        item_slug = item.get('slug', '').lower().strip()
+        for key, existing in merged_data.items():
+            existing_slug = existing.get('slug', '').lower().strip()
+            if item_slug == existing_slug and item_slug != '':
+                return key
+    
+    # PRIORITÉ 3: Titre normalisé (enlever espaces, accents, ponctuation)
+    title = item.get('title', '').lower().strip()
+    if title:
+        # Normaliser le titre (enlever tout sauf lettres et chiffres)
+        title_clean = re.sub(r'[^a-z0-9]', '', title)
+        if title_clean:  # S'assurer que ce n'est pas vide
+            for key, existing in merged_data.items():
+                existing_title = existing.get('title', '').lower().strip()
+                existing_title_clean = re.sub(r'[^a-z0-9]', '', existing_title)
+                if title_clean == existing_title_clean and title_clean != '':
+                    return key
+    
+    # PRIORITÉ 4: ID numérique (moins fiable car peut varier entre sources)
+    # On ne l'utilise plus pour la recherche, seulement pour la clé unique
+    
+    return None
 
 def load_all_json_files(data_type='movies'):
     """
@@ -290,16 +452,18 @@ def load_all_json_files(data_type='movies'):
         data_type: 'movies' ou 'series'
     
     Returns:
-        Liste fusionnée sans doublons
+        Liste fusionnée sans doublons avec un maximum de données
     """
     data_dir = ROOT_DIR / 'data'
     data_dir.mkdir(parents=True, exist_ok=True)
     
     merged_data = {}  # Utiliser un dict pour identifier les doublons
     files_loaded = []
+    total_items_processed = 0
+    duplicates_merged = 0
     
     # Scanner tous les fichiers JSON
-    for json_file in data_dir.glob('*.json'):
+    for json_file in sorted(data_dir.glob('*.json')):  # Tri pour cohérence
         try:
             with open(json_file, 'r', encoding='utf-8') as f:
                 content = json.load(f)
@@ -315,34 +479,60 @@ def load_all_json_files(data_type='movies'):
                 continue
                 
             files_loaded.append(json_file.name)
+            logger.info(f"📂 Chargement de {json_file.name}: {len(items)} {data_type}")
             
             # Fusionner les items
             for item in items:
-                # Utiliser le titre comme clé unique (ou id si disponible)
-                key = item.get('id') or item.get('title', '').lower().strip()
+                total_items_processed += 1
                 
-                if not key:
-                    continue
+                # Chercher si cet item existe déjà
+                existing_key = find_matching_key(item, merged_data)
                 
-                if key in merged_data:
+                if existing_key:
                     # Fusionner avec l'existant
+                    duplicates_merged += 1
                     if data_type == 'series':
-                        merged_data[key] = merge_serie(merged_data[key], item)
+                        old_seasons = len(merged_data[existing_key].get('episodes_data', {}).get('seasons', []))
+                        merged_data[existing_key] = merge_serie(merged_data[existing_key], item)
+                        new_seasons = len(merged_data[existing_key].get('episodes_data', {}).get('seasons', []))
+                        if new_seasons > old_seasons:
+                            logger.info(f"  ✅ Série fusionnée: {item.get('title', 'Unknown')} - Saisons: {old_seasons} → {new_seasons}")
                     else:
-                        merged_data[key] = merge_movie(merged_data[key], item)
+                        merged_data[existing_key] = merge_movie(merged_data[existing_key], item)
+                        logger.debug(f"  ✅ Film fusionné: {item.get('title', 'Unknown')}")
                 else:
-                    merged_data[key] = item
+                    # Nouvel item
+                    new_key = get_unique_key(item)
+                    merged_data[new_key] = item
         
         except Exception as e:
-            logger.warning(f"Erreur lors du chargement de {json_file.name}: {str(e)}")
+            logger.error(f"❌ Erreur lors du chargement de {json_file.name}: {str(e)}")
+            import traceback
+            logger.error(traceback.format_exc())
             continue
     
     result = list(merged_data.values())
     
     if files_loaded:
-        logger.info(f"📁 Chargé {len(result)} {data_type} depuis {len(files_loaded)} fichiers: {', '.join(files_loaded)}")
+        logger.info(f"")
+        logger.info(f"📊 RÉSUMÉ DU CHARGEMENT:")
+        logger.info(f"  • Fichiers traités: {len(files_loaded)}")
+        logger.info(f"  • Items traités: {total_items_processed}")
+        logger.info(f"  • Duplicatas fusionnés: {duplicates_merged}")
+        logger.info(f"  • {data_type.upper()} uniques: {len(result)}")
+        logger.info(f"  • Fichiers: {', '.join(files_loaded)}")
+        
+        # Statistiques détaillées pour les séries
+        if data_type == 'series':
+            total_seasons = sum(len(s.get('episodes_data', {}).get('seasons', [])) for s in result)
+            total_episodes = sum(
+                sum(len(season.get('episodes', [])) for season in s.get('episodes_data', {}).get('seasons', []))
+                for s in result
+            )
+            logger.info(f"  • Total saisons: {total_seasons}")
+            logger.info(f"  • Total épisodes: {total_episodes}")
     else:
-        logger.info(f"📁 Aucun fichier {data_type} trouvé dans data/")
+        logger.warning(f"⚠️ Aucun fichier {data_type} trouvé dans data/")
     
     return result
 
